@@ -1,0 +1,28 @@
+{
+ "fps": 30,
+ "height": 1080,
+ "narration": "narration.mp3",
+ "output": "output.mp4",
+ "scenes": [
+  {
+   "duration": 6,
+   "image": "scenes/scene1.jpg",
+   "zoom": "in"
+  },
+  {
+   "duration": 8,
+   "image": "scenes/scene2.jpg",
+   "zoom": "out"
+  },
+  {
+   "duration": 5,
+   "image": "scenes/scene3.jpg",
+   "zoom": "in"
+  }
+ ],
+ "title": "My Film",
+ "transition": "fade",
+ "transition_duration": 0.5,
+ "width": 1920,
+ "chunk_seconds": 60
+}
