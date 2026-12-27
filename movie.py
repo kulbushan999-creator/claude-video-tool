@@ -26,6 +26,16 @@ Scene types:
         keyframed x/y/scale/rotation, depth parallax against an animated
         camera (pan/zoom/shake), colour grade, grain, vignette, letterbox,
         burned subtitles, fade transitions. Rendered by FFmpeg filtergraph.
+        Anime shot vocabulary (Seedance-style): camera presets
+        back_follow / front_tracking / front_inverted / feet_pov /
+        side_tracking / side_fly / aerial_reveal / orbit / whip_pan /
+        handheld with roll, bob and quintic-smooth easing; character
+        "views" (back/front/side/feet) auto-picked per shot; procedural
+        motion presets run/walk/fly/hover/fall/swim/idle (bob, sway,
+        bank, squash); limb rig "parts" with pivot swing; foreground
+        scroll_x/scroll_y, depth_of_field blur, speed_lines / particles /
+        motion_blur effects, "anime" grade, whip transitions.
+        Demo: python movie.py example-anime
   "3d"  Real software 3D (pure Python rasteriser, no GPU): box / pyramid /
         prism / cylinder / cone / sphere / plane meshes, perspective
         camera with keyframed dolly/orbit, flat-shaded lighting + fog,
@@ -40,7 +50,7 @@ import argparse, hashlib, json, math, os, shutil, struct, subprocess
 import sys, time, zlib
 from pathlib import Path
 
-ENGINE_VERSION = "1.1.0"
+ENGINE_VERSION = "1.2.0"
 QUALITY = {
     "draft":  dict(width=1280, height=720,  fps=24, crf=23, preset="veryfast"),
     "high":   dict(width=1920, height=1080, fps=24, crf=16, preset="medium"),
@@ -55,6 +65,12 @@ GRADES = {  # eq + curves presets, applied to every scene
     "cool": "eq=contrast=1.06:saturation=1.05,colorbalance=rs=-0.06:bs=0.10",
     "vivid": "eq=contrast=1.10:saturation=1.35:brightness=0.02",
     "mono": "hue=s=0,eq=contrast=1.12",
+    # Anime look: punchy saturation, lifted shadows, clean highlights.
+    "anime": "eq=contrast=1.07:saturation=1.38:brightness=0.02,"
+             "curves=r='0/0.04 0.5/0.54 1/1':g='0/0.03 0.5/0.52 1/1'"
+             ":b='0/0.06 0.5/0.52 1/1',unsharp=5:5:0.55:5:5:0",
+    "sunset": "eq=contrast=1.06:saturation=1.28:brightness=0.01,"
+              "colorbalance=rs=0.14:gs=0.03:bs=-0.14",
 }
 
 def fail(msg):
@@ -98,6 +114,16 @@ def ease(u, kind):
     if kind == "in": return u * u
     if kind == "out": return 1 - (1 - u) ** 2
     if kind == "inout": return u * u * (3 - 2 * u)
+    # Quintic: zero velocity AND acceleration at both ends — the smooth
+    # camera/character feel of AI-anime shots. Recommended default.
+    if kind == "smoother": return u ** 3 * (u * (u * 6 - 15) + 10)
+    if kind == "cubic_in": return u ** 3
+    if kind == "cubic_out": return 1 - (1 - u) ** 3
+    if kind == "cubic_inout":
+        return 4 * u ** 3 if u < 0.5 else 1 - (-2 * u + 2) ** 3 / 2
+    if kind == "back_out":  # slight overshoot, settles — lively entrances
+        c = 1.70158
+        return 1 + (c + 1) * (u - 1) ** 3 + c * (u - 1) ** 2
     return u
 
 def interp_keys(keys, t, prop, default):
@@ -129,9 +155,162 @@ def expr_keys(keys, prop, default, tvar="T"):
         if kind == "linear": s = u
         elif kind == "in": s = f"({u}*{u})"
         elif kind == "out": s = f"(1-(1-{u})*(1-{u}))"
+        elif kind == "smoother": s = f"({u}*{u}*{u}*({u}*({u}*6-15)+10))"
+        elif kind == "cubic_in": s = f"({u}*{u}*{u})"
+        elif kind == "cubic_out": s = f"(1-(1-{u})*(1-{u})*(1-{u}))"
+        elif kind == "cubic_inout":
+            s = f"if(lt({u},0.5),4*{u}*{u}*{u},1-pow(-2*{u}+2,3)/2)"
+        elif kind == "back_out":
+            s = f"(1+2.70158*pow({u}-1,3)+1.70158*pow({u}-1,2))"
         else: s = f"({u}*{u}*(3-2*{u}))"
         expr = f"if(lt({tvar},{t1}),({v0}+({v1}-{v0})*{s}),{expr})"
     return f"if(lt({tvar},{pts[0][0]}),({pts[0][1]}),{expr})"
+
+# ------------------------------------------------- anime shot presets ----
+# Seedance/Higgsfield-style camera vocabulary. A scene says e.g.
+#   "camera": {"preset": "back_follow"}
+# and gets smooth (quintic-eased) keyframes + procedural bob/roll-sway.
+# "amount" scales the move, "zoom_from"/"zoom_to" override the push,
+# explicit "keyframes" replace the preset keys entirely.
+# Character layers with "views": {back,front,side,feet} auto-pick the
+# matching view for the shot (see SHOT_VIEW).
+SHOT_VIEW = {
+    "back_follow": "back", "front_tracking": "front",
+    "front_inverted": "front", "feet_pov": "feet",
+    "side_tracking": "side", "side_fly": "side",
+    "aerial": "back", "aerial_reveal": "back", "orbit": "front",
+    "dolly_in": "front", "dolly_out": "back",
+}
+def camera_preset(scene):
+    """Return (keyframes, opts) for a scene's camera spec.
+    opts: bob_amp (fraction of H), bob_freq, roll_sway (deg), shake."""
+    cam = scene.get("camera", [])
+    dur = float(scene["duration"])
+    if isinstance(cam, list):
+        return cam, {}
+    if not isinstance(cam, dict):
+        return [], {}
+    opts = {k: cam[k] for k in ("bob_amp", "bob_freq", "roll_sway", "shake")
+            if k in cam}
+    if cam.get("keyframes"):
+        return cam["keyframes"], opts
+    name = cam.get("preset", "static")
+    a = float(cam.get("amount", 1.0))
+    z0 = cam.get("zoom_from"); z1 = cam.get("zoom_to")
+    def K(t, x=0, y=0, zoom=1.0, roll=0):
+        return dict(t=round(t, 3), x=round(x * a, 4), y=round(y * a, 4),
+                    zoom=round(zoom, 4), roll=round(roll, 3),
+                    ease="smoother")
+    presets = {
+        # Behind the character, slow push-in (opening chase shot).
+        "back_follow": ([K(0, -0.012, 0.020, z0 or 1.00),
+                         K(dur, 0.012, -0.010, z1 or 1.18)], {}),
+        # Camera retreats in front of an approaching character.
+        "front_tracking": ([K(0, 0.010, -0.008, z0 or 1.16),
+                            K(dur, -0.010, 0.012, z1 or 1.00)],
+                           {"bob_amp": 0.006, "bob_freq": 1.6}),
+        # Upside-down front shot (roll 180, slowly settling).
+        "front_inverted": ([K(0, 0, 0, z0 or 1.10, 180),
+                            K(dur, 0, 0.010, z1 or 1.02, 171)],
+                           {"bob_amp": 0.008, "bob_freq": 1.1}),
+        # Looking down at running feet: fast bob + roll sway.
+        "feet_pov": ([K(0, 0, 0.030, z0 or 1.04),
+                      K(dur, 0, -0.010, z1 or 1.20)],
+                     {"bob_amp": 0.014, "bob_freq": 2.3, "roll_sway": 3.0}),
+        # Lateral tracking: world sweeps past (pair with scroll_x layers).
+        "side_tracking": ([K(0, -0.055, 0, z0 or 1.06),
+                           K(dur, 0.055, 0, z1 or 1.06)],
+                          {"bob_amp": 0.005, "bob_freq": 1.8}),
+        "side_fly": ([K(0, -0.065, 0.015, z0 or 1.10),
+                      K(dur * 0.5, 0, -0.015, 1.04),
+                      K(dur, 0.065, 0.010, z1 or 1.12)],
+                     {"bob_amp": 0.010, "bob_freq": 0.9, "roll_sway": 2.0}),
+        # High reveal: start tight, pull up/back to the whole village.
+        "aerial": ([K(0, 0, -0.020, z0 or 1.32),
+                    K(dur, 0, 0.025, z1 or 0.86)], {}),
+        "aerial_reveal": ([K(0, -0.020, -0.030, z0 or 1.38),
+                           K(dur, 0.020, 0.030, z1 or 0.84)], {}),
+        "orbit": ([K(0, -0.050, 0, 1.08, -2), K(dur * 0.25, 0, -0.012, 1.14, 0),
+                   K(dur * 0.5, 0.050, 0, 1.08, 2),
+                   K(dur * 0.75, 0, 0.012, 1.02, 0),
+                   K(dur, -0.050, 0, 1.08, -2)], {}),
+        "dolly_in": ([K(0, 0, 0, z0 or 1.0), K(dur, 0, 0, z1 or 1.30)], {}),
+        "dolly_out": ([K(0, 0, 0, z0 or 1.30), K(dur, 0, 0, z1 or 1.0)], {}),
+        "pan_left": ([K(0, 0.05, 0, 1.08), K(dur, -0.05, 0, 1.08)], {}),
+        "pan_right": ([K(0, -0.05, 0, 1.08), K(dur, 0.05, 0, 1.08)], {}),
+        "tilt_up": ([K(0, 0, 0.045, 1.08), K(dur, 0, -0.045, 1.08)], {}),
+        "tilt_down": ([K(0, 0, -0.045, 1.08), K(dur, 0, 0.045, 1.08)], {}),
+        # Fast sweep through the middle (transition shot).
+        "whip_pan": ([K(0, -0.09, 0, 1.10), K(dur * 0.42, -0.09, 0, 1.10),
+                      K(dur * 0.58, 0.09, 0, 1.10),
+                      K(dur, 0.09, 0, 1.10)], {}),
+        "handheld": ([K(0, 0, 0, 1.06), K(dur, 0.008, -0.006, 1.10)],
+                     {"bob_amp": 0.006, "bob_freq": 1.3,
+                      "roll_sway": 1.2, "shake": 2.5}),
+        "static": ([K(0), K(dur)], {}),
+    }
+    if name not in presets:
+        fail(f"unknown camera preset {name!r} "
+             f"(use {', '.join(sorted(presets))})")
+    keys, preset_opts = presets[name]
+    merged = dict(preset_opts); merged.update(opts)
+    return keys, merged
+
+# Procedural character motion: a still sprite that runs/flies/hovers with
+# bob, sway, bank and squash-and-stretch instead of sliding frozen.
+# layer "motion": "run" | {"preset":"fly","speed":1.2,"amp":1.5,"phase":0.5}
+MOTION_PRESETS = {
+    #          bob_amp(H) bob_freq sway_x(W) rot_deg squash
+    "idle":  dict(bob=0.004, freq=0.35, sway=0.002, rot=0.6, squash=0.012),
+    "walk":  dict(bob=0.012, freq=1.15, sway=0.004, rot=2.0, squash=0.020),
+    "run":   dict(bob=0.026, freq=1.90, sway=0.006, rot=3.2, squash=0.045),
+    "fly":   dict(bob=0.020, freq=0.65, sway=0.010, rot=4.5, squash=0.015),
+    "hover": dict(bob=0.014, freq=0.55, sway=0.004, rot=1.8, squash=0.018),
+    "fall":  dict(bob=0.010, freq=0.90, sway=0.012, rot=6.0, squash=0.010),
+    "swim":  dict(bob=0.016, freq=0.80, sway=0.008, rot=3.0, squash=0.025),
+}
+def motion_offsets(motion, T, W, H):
+    """Return (dx, dy, drot_deg, scale_factor) FFmpeg expr strings."""
+    if not motion: return "0", "0", "0", "1"
+    if isinstance(motion, str): motion = {"preset": motion}
+    name = motion.get("preset", "idle")
+    if name not in MOTION_PRESETS:
+        fail(f"unknown motion preset {name!r} "
+             f"(use {', '.join(sorted(MOTION_PRESETS))})")
+    p = dict(MOTION_PRESETS[name])
+    speed = float(motion.get("speed", 1.0)); amp = float(motion.get("amp", 1.0))
+    phase = float(motion.get("phase", 0.0))
+    f = p["freq"] * speed
+    ph = f"(2*PI*{f}*{T}+{phase * 6.2831853})"
+    if name in ("walk", "run"):  # bounce up on each step, never below ground
+        dy = f"(-{p['bob'] * amp * H}*abs(sin(PI*{f}*{T}+{phase * 3.1415927})))"
+    else:
+        dy = f"({p['bob'] * amp * H}*sin({ph}))"
+    dx = f"({p['sway'] * amp * W}*sin({ph}*0.5+1.3))"
+    drot = f"({p['rot'] * amp}*sin({ph}))"
+    scale = f"(1+{p['squash'] * amp}*sin({ph}*2))"
+    return dx, dy, drot, scale
+
+_IMG_SIZE = {}
+def image_size(path):
+    """(w,h) of an image: PNG header fast path, ffprobe fallback."""
+    key = str(path)
+    if key not in _IMG_SIZE:
+        size = None
+        try:
+            with open(path, "rb") as f:
+                head = f.read(24)
+            if head[:8] == b"\x89PNG\r\n\x1a\n":
+                size = struct.unpack(">II", head[16:24])
+        except OSError:
+            pass
+        if not size:
+            info = probe(path)
+            s = next((s for s in (info or {}).get("streams", [])
+                      if s.get("width")), None)
+            size = (s["width"], s["height"]) if s else (100, 100)
+        _IMG_SIZE[key] = size
+    return _IMG_SIZE[key]
 
 def esc_path(p):
     return str(p).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
@@ -180,6 +359,9 @@ class Project:
         if scene.get("background"): out.append(scene["background"])
         for lay in scene.get("layers", []):
             if lay.get("image"): out.append(lay["image"])
+            out.extend((lay.get("views") or {}).values())
+            for part in lay.get("parts", []):
+                if part.get("image"): out.append(part["image"])
         return out
 
     def chunks(self):
@@ -234,14 +416,57 @@ class Project:
         return d is not None and abs(d - job["duration"]) < 0.6
 
 # ---------------------------------------------------------- 2D / 2.5D -----
+def effect_png(proj, kind):
+    """Generate (once, cached in work dir) a transparent effect overlay:
+    radiating speed lines, or drifting petals / snow / sparkles."""
+    d = proj.work / "effects"; d.mkdir(parents=True, exist_ok=True)
+    path = d / f"{kind}.png"
+    if path.exists(): return path
+    W, H = 1280, 720
+    if kind == "speed_lines":
+        def px(x, y):
+            dx, dy = x - W / 2, y - H / 2
+            r = math.hypot(dx, dy)
+            if r < 190: return (0, 0, 0, 0)
+            ang = math.atan2(dy, dx)
+            line = abs(math.sin(ang * 46 + r * 0.004))
+            if line > 0.925:
+                a = int(235 * min(1.0, (r - 190) / 260))
+                return (255, 255, 255, a)
+            return (0, 0, 0, 0)
+    else:
+        palette = {"particles_petals": (255, 170, 205),
+                   "particles_snow": (255, 255, 255),
+                   "particles_sparkle": (255, 225, 130)}.get(
+                       kind, (255, 170, 205))
+        filled = set()
+        seed = 12345
+        for _ in range(150):  # deterministic scatter, stamped once
+            seed = (seed * 1103515245 + 12345) % 2 ** 31
+            cx = seed % W
+            seed = (seed * 1103515245 + 12345) % 2 ** 31
+            cy, r = seed % H, 3 + seed % 7
+            for yy in range(cy - r, cy + r + 1):
+                for xx in range(cx - r, cx + r + 1):
+                    if (xx - cx) ** 2 + ((yy - cy) * 1.6) ** 2 < r * r:
+                        filled.add((xx, yy))
+        def px(x, y):
+            return palette + (190,) if (x, y) in filled else (0, 0, 0, 0)
+    write_png(path, W, H, px)
+    return path
+
 def render_2d_chunk(proj, job, out_partial):
     scene = proj.scenes[job["scene_index"]]
     W, H, fps = proj.width, proj.height, proj.fps
     dur, off = job["duration"], job["offset"]
     scene_dur = float(scene["duration"])
-    CW, CH = even(W * 1.25), even(H * 1.25)   # overscan canvas for camera
     T = f"(t+{off})"                          # scene-time in expressions
-    cam = scene.get("camera", [])
+    cam, cam_opts = camera_preset(scene)
+    zooms = [float(k["zoom"]) for k in cam if "zoom" in k] or [1.0]
+    # Overscan canvas: enough for camera travel, roll, and aerial
+    # zoom-out below 1.0 (crop window larger than the output frame).
+    over = max(1.30, 1.0 / max(0.55, min(zooms)) + 0.18)
+    CW, CH = even(W * over), even(H * over)
     cam_x = expr_keys(cam, "x", 0, T)
     cam_y = expr_keys(cam, "y", 0, T)
     if cam and all(abs(float(k.get("x", 0))) <= 2 for k in cam):
@@ -249,10 +474,24 @@ def render_2d_chunk(proj, job, out_partial):
     if cam and all(abs(float(k.get("y", 0))) <= 2 for k in cam):
         cam_y = f"({cam_y})*{H}"
     cam_z = expr_keys(cam, "zoom", 1, T)
-    shake = float(scene.get("shake", 0))
+    cam_roll = expr_keys(cam, "roll", 0, T)
+    # Procedural camera life: bob (footsteps / flight) + roll sway.
+    if cam_opts.get("bob_amp"):
+        bf = float(cam_opts.get("bob_freq", 1.5))
+        cam_y = (f"({cam_y}+{float(cam_opts['bob_amp']) * H}"
+                 f"*sin(2*PI*{bf}*{T}))")
+        cam_x = (f"({cam_x}+{float(cam_opts['bob_amp']) * 0.45 * W}"
+                 f"*sin(PI*{bf}*{T}+0.9))")
+    if cam_opts.get("roll_sway"):
+        rf = float(cam_opts.get("bob_freq", 1.0))
+        cam_roll = (f"({cam_roll}+{float(cam_opts['roll_sway'])}"
+                    f"*sin(2*PI*{rf}*{T}))")
+    shake = float(scene.get("shake", cam_opts.get("shake", 0)))
     if shake:
         cam_x = f"({cam_x}+{shake}*sin(37*{T})*sin(23*{T}))"
         cam_y = f"({cam_y}+{shake}*cos(41*{T})*sin(29*{T}))"
+    shot = (scene.get("camera") or {}).get("preset") \
+        if isinstance(scene.get("camera"), dict) else None
 
     inputs, filters = [], []
     def add_input(path):
@@ -261,8 +500,21 @@ def render_2d_chunk(proj, job, out_partial):
 
     if scene.get("background"):
         bi = add_input(proj.resolve(scene["background"]))
-        filters.append(f"[{bi}:v]scale={CW}:{CH}:force_original_aspect_ratio=increase,"
-                       f"crop={CW}:{CH},setsar=1,fps={fps}[base]")
+        bg_depth = float(scene.get("background_depth", 0.12))
+        bg_scroll = float(scene.get("background_scroll_x", 0))
+        if bg_depth or bg_scroll:
+            # Wider background that drifts against the camera / scrolls
+            # past, so even the far plane has parallax depth.
+            BW = even(CW * 1.35)
+            bx = (f"(iw-ow)/2-({cam_x})*{bg_depth}"
+                  f"-({bg_scroll}*{W}*{T})")
+            filters.append(
+                f"[{bi}:v]scale={BW}:{CH}:force_original_aspect_ratio=increase,"
+                f"crop=w={CW}:h={CH}:x='{bx}':y=(ih-oh)/2,setsar=1,"
+                f"fps={fps}[base]")
+        else:
+            filters.append(f"[{bi}:v]scale={CW}:{CH}:force_original_aspect_ratio=increase,"
+                           f"crop={CW}:{CH},setsar=1,fps={fps}[base]")
     else:
         col = scene.get("background_color", "0x101828")
         inputs += ["-f", "lavfi", "-t", str(dur),
@@ -270,31 +522,120 @@ def render_2d_chunk(proj, job, out_partial):
         filters.append("[0:v]setsar=1[base]")
     cur = "base"
 
-    layers = sorted(scene.get("layers", []),
-                    key=lambda l: float(l.get("depth", 0.5)))
+    # Expand character layers: pick the sprite view matching the shot
+    # (back/front/side/feet), and turn rig "parts" (arms, legs, hair,
+    # cloth) into pseudo-layers that follow the parent + swing on pivots.
+    expanded = []
+    for lay in scene.get("layers", []):
+        lay = dict(lay)
+        views = lay.get("views") or {}
+        if views and not lay.get("image"):
+            want = lay.get("view") or SHOT_VIEW.get(shot or "", "front")
+            lay["image"] = views.get(want) or next(iter(views.values()))
+        if lay.get("image"):
+            expanded.append(lay)
+        for pi, part in enumerate(lay.get("parts", [])):
+            p = dict(part)
+            p.setdefault("depth", float(lay.get("depth", 0.5))
+                         + 0.001 * (pi + 1))
+            p.setdefault("motion", lay.get("motion"))
+            for k in ("fade_in", "fade_out", "start", "end"):
+                if k in lay: p.setdefault(k, lay[k])
+            ox, oy = float(part.get("x", 0)), float(part.get("y", 0))
+            keys = lay.get("keyframes", [])
+            if keys:
+                p["keyframes"] = [
+                    dict(k, x=float(k.get("x", lay.get("x", 0))) + ox,
+                         y=float(k.get("y", lay.get("y", 0))) + oy)
+                    for k in keys]
+            else:
+                p["x"] = float(lay.get("x", 0)) + ox
+                p["y"] = float(lay.get("y", 0)) + oy
+            expanded.append(p)
+    # Scene effects as front pseudo-layers (generated once, cached).
+    fx = scene.get("effects", {})
+    if fx.get("speed_lines"):
+        expanded.append(dict(
+            image=str(effect_png(proj, "speed_lines")),
+            width=1.55, depth=0.97,
+            opacity=min(1.0, float(fx["speed_lines"])),
+            keyframes=[{"t": 0, "x": 0, "y": 0, "rotation": 0},
+                       {"t": scene_dur, "x": 0, "y": 0, "rotation": 14}]))
+    if fx.get("particles"):
+        kind = fx["particles"] if isinstance(fx["particles"], str) \
+            else "petals"
+        expanded.append(dict(
+            image=str(effect_png(proj, f"particles_{kind}")),
+            width=1.30, depth=0.96, opacity=0.85,
+            keyframes=[{"t": 0, "x": -0.04, "y": -0.22},
+                       {"t": scene_dur, "x": 0.04, "y": 0.22}]))
+    layers = sorted(expanded, key=lambda l: float(l.get("depth", 0.5)))
     for n, lay in enumerate(layers):
         if not lay.get("image"): continue
-        li = add_input(proj.resolve(lay["image"]))
+        lay_path = proj.resolve(lay["image"])
+        li = add_input(lay_path)
         keys = lay.get("keyframes", [])
         depth = float(lay.get("depth", 0.5))     # 0 far .. 1 near
         tw = lay.get("width", 0.4)
         tw_px = tw * W if float(tw) <= 2 else float(tw)
-        s_expr = expr_keys(keys, "scale", lay.get("scale", 1), T)
-        # eval=frame only when scale is actually keyframed (much faster)
-        ev = ":eval=frame" if any("scale" in k for k in keys) else ""
-        chain = [f"[{li}:v]format=rgba",
-                 f"scale=w='trunc({tw_px}*({s_expr})/2)*2'"
-                 f":h='trunc(ih/iw*{tw_px}*({s_expr})/2)*2'{ev}"]
+        m_dx, m_dy, m_rot, m_scale = motion_offsets(
+            lay.get("motion"), T, W, H)
+        s_expr = f"({expr_keys(keys, 'scale', lay.get('scale', 1), T)})" \
+                 f"*({m_scale})"
+        # eval=frame only when scale actually changes (much faster)
+        ev = ":eval=frame" if (any("scale" in k for k in keys)
+                               or lay.get("motion")) else ""
+        chain = [f"[{li}:v]format=rgba"]
+        if lay.get("flip_x"): chain.append("hflip")
+        if lay.get("flip_y"): chain.append("vflip")
+        # Static size first: pad/rotate break if their input size changes
+        # per frame, so animated scale goes LAST, just before overlay
+        # (overlay accepts varying size). See scale append below.
+        chain.append(f"scale=w={even(tw_px)}:h=-2")
+        # Depth of field: far planes and near foreground soften, the
+        # focus depth stays sharp — instant anime depth.
+        blur = lay.get("blur")
+        if blur is None and scene.get("depth_of_field"):
+            focus = float(scene.get("focus_depth", 0.6))
+            blur = min(7.0, abs(depth - focus) * 14) \
+                if abs(depth - focus) > 0.22 else 0
+        if blur and float(blur) > 0.3:
+            chain.append(f"gblur=sigma={float(blur):.1f}")
+        # Rig pivot: pad so rotation turns around shoulder/hip (top
+        # centre, pivot [0.5,0]) or ankle/neck (bottom, [0.5,1]).
+        pivot = lay.get("pivot") or [0.5, 0.5]
+        if float(pivot[1]) == 0:
+            chain.append("pad=iw:ih*2:0:0:color=black@0")
+        elif float(pivot[1]) == 1:
+            chain.append("pad=iw:ih*2:0:ih:color=black@0")
+        swing = lay.get("swing") or {}
         rot_keys = [k for k in keys if "rotation" in k]
-        if rot_keys or float(lay.get("rotation", 0)):
+        if rot_keys or float(lay.get("rotation", 0)) \
+                or lay.get("motion") or swing:
             r_expr = expr_keys(keys, "rotation", lay.get("rotation", 0), T)
-            chain.append(f"rotate=angle='({r_expr})*PI/180'"
-                         f":ow='rotw(iw)':oh='roth(ih)':c=none")
+            extra = f"+({m_rot})"
+            if swing:  # limb swing: amp degrees at freq Hz, phase 0..1
+                extra += (f"+{float(swing.get('amp', 18))}"
+                          f"*sin(2*PI*{float(swing.get('freq', 1.9))}*{T}"
+                          f"+{float(swing.get('phase', 0)) * 6.2831853})")
+            # Fixed output size: animated scale changes the input size
+            # every frame, and rotate with ow=rotw(iw) then breaks the
+            # filter graph. Centre stays centre, so placement is exact.
+            iw0, ih0 = image_size(lay_path)
+            base_h = tw_px * ih0 / max(1, iw0)
+            if float(pivot[1]) in (0, 1): base_h *= 2
+            ow_f = even(tw_px * 1.55 + 8)
+            oh_f = even(base_h * 1.55 + 8)
+            chain.append(f"rotate=angle='(({r_expr}){extra})*PI/180'"
+                         f":ow={ow_f}:oh={oh_f}:c=none")
         if float(lay.get("opacity", 1)) < 1:
             chain.append(f"colorchannelmixer=aa={float(lay['opacity'])}")
         fi, fo = float(lay.get("fade_in", 0)), float(lay.get("fade_out", 0))
         if fi: chain.append(f"fade=t=in:st={max(0,lay.get('start',0)-off)}:d={fi}:alpha=1")
         if fo: chain.append(f"fade=t=out:st={max(0,scene_dur-fo-off)}:d={fo}:alpha=1")
+        # Animated scale (keyframed zoom + motion squash) last.
+        chain.append(f"scale=w='trunc(iw*({s_expr})/2)*2'"
+                     f":h='trunc(ih*({s_expr})/2)*2'{ev}")
         chain.append(f"fps={fps}[lay{n}]")
         filters.append(",".join(chain))
         x_expr = expr_keys(keys, "x", lay.get("x", 0), T)
@@ -307,8 +648,15 @@ def render_2d_chunk(proj, job, out_partial):
             y_expr = f"({y_expr})*{H}"
         # x/y are centre-based in output coords; convert to canvas top-left,
         # then apply parallax: near layers move more against the camera.
-        ox = (f"({CW}/2+({x_expr})-overlay_w/2-({cam_x})*{depth})")
-        oy = (f"({CH}/2+({y_expr})-overlay_h/2-({cam_y})*{depth})")
+        # scroll_x/y (fraction of frame per second) sweeps foreground
+        # planes past for tracking/flying shots; motion adds bob/sway.
+        parallax = float(lay.get("parallax", depth))
+        scroll_x = float(lay.get("scroll_x", 0)) * W
+        scroll_y = float(lay.get("scroll_y", 0)) * H
+        ox = (f"({CW}/2+({x_expr})+({m_dx})+({scroll_x}*{T})"
+              f"-overlay_w/2-({cam_x})*{parallax})")
+        oy = (f"({CH}/2+({y_expr})+({m_dy})+({scroll_y}*{T})"
+              f"-overlay_h/2-({cam_y})*{parallax})")
         enable = ""
         if "start" in lay or "end" in lay:
             a = float(lay.get("start", 0)) - off
@@ -318,9 +666,17 @@ def render_2d_chunk(proj, job, out_partial):
                        f"{enable}[comp{n}]")
         cur = f"comp{n}"
 
-    post = [f"crop=w='trunc({W}/({cam_z})/2)*2':h='trunc({H}/({cam_z})/2)*2'"
-            f":x='(iw-ow)/2+({cam_x})':y='(ih-oh)/2+({cam_y})'",
-            f"scale={W}:{H}:flags=lanczos", "setsar=1"]
+    post = []
+    # Camera roll (dutch / inverted front shot): pre-scale so the crop
+    # window never sees past the rotated canvas edges.
+    if any("roll" in k for k in cam) or cam_opts.get("roll_sway"):
+        post += ["scale=iw*1.22:ih*1.22:flags=lanczos",
+                 f"rotate=angle='({cam_roll})*PI/180':ow=iw:oh=ih:c=black"]
+    post += [f"crop=w='trunc({W}/({cam_z})/2)*2':h='trunc({H}/({cam_z})/2)*2'"
+             f":x='(iw-ow)/2+({cam_x})':y='(ih-oh)/2+({cam_y})'",
+             f"scale={W}:{H}:flags=lanczos", "setsar=1"]
+    if fx.get("motion_blur"):  # frame-blend smear for fast action
+        post.append("tmix=frames=3:weights='1 2 3'")
     grade = GRADES.get(scene.get("grade", proj.cfg.get("grade", "cinematic")), "")
     if grade: post.append(grade)
     if proj.cfg.get("vignette", True): post.append("vignette=PI/5")
@@ -346,8 +702,10 @@ def render_2d_chunk(proj, job, out_partial):
               f":box=1:boxcolor=black@0.45:boxborderw=14"
               f":x=(w-text_w)/2:y=h-text_h-{int(H*0.07)}"
               f":enable='between(t,{max(0,a)},{b})'")
-    trans = proj.cfg.get("transition", "fade")
+    trans = scene.get("transition", proj.cfg.get("transition", "fade"))
     td = float(proj.cfg.get("transition_duration", 0.4))
+    if trans == "whip":  # near-hard cut, tiny dip — anime shot change
+        trans, td = "fade", min(td, 0.12)
     if trans == "fade" and td > 0:
         if off == 0: post.append(f"fade=t=in:st=0:d={td}")
         if off + dur >= scene_dur - 1e-9:
@@ -468,12 +826,45 @@ def render_3d_frame(scene, t, W, H):
         rgb = bytes(int(top[i] + (bot[i]-top[i]) * u) for i in range(3))
         frame[y*W*3:(y+1)*W*3] = rgb * W
     cam = scene.get("camera3d", {})
+    if cam.get("preset"):
+        # Anime shot vocabulary in 3D: camera placed around a target.
+        tgt = cam.get("target", [0, 1, 0])
+        dist = float(cam.get("distance", 11))
+        dur = max(0.01, float(scene["duration"]))
+        u = ease(t / dur, cam.get("ease", "smoother"))
+        name = cam["preset"]
+        if name == "back_follow":
+            eye = (tgt[0], tgt[1] + 1.6, tgt[2] + dist * (1 - 0.25 * u))
+        elif name == "front_tracking":
+            eye = (tgt[0], tgt[1] + 0.8, tgt[2] - dist * (0.75 + 0.25 * u))
+        elif name == "side_tracking":
+            eye = (tgt[0] + dist, tgt[1] + 1.2,
+                   tgt[2] + (0.5 - u) * dist * 0.9)
+        elif name == "aerial":
+            eye = (tgt[0], tgt[1] + dist * (0.35 + 1.15 * u),
+                   tgt[2] + dist * (1.05 - 0.55 * u))
+        elif name == "orbit":
+            a0 = float(cam.get("angle_from", -50))
+            a = math.radians(a0 + (float(cam.get("angle_to", 50)) - a0) * u)
+            eye = (tgt[0] + dist * math.sin(a), tgt[1] + 1.8,
+                   tgt[2] + dist * math.cos(a))
+        elif name == "feet_pov":
+            eye = (tgt[0], tgt[1] + 0.45
+                   + 0.09 * abs(math.sin(math.pi * 2.2 * t)),
+                   tgt[2] + dist * 0.32)
+        else:
+            fail(f"unknown camera3d preset {name!r} (back_follow/"
+                 "front_tracking/side_tracking/aerial/orbit/feet_pov)")
+        look = tuple(cam.get("look", tgt))
+        cam = dict(cam, _eye=eye, _look=look)
     keys = cam.get("keyframes", [])
     def cam_prop(prop, default, idx=None):
         if keys and any(prop in k for k in keys):
             return interp_keys(keys, t, prop, default)
         return default
-    if keys:
+    if cam.get("_eye"):
+        eye, look = cam["_eye"], cam["_look"]
+    elif keys:
         eye = tuple(cam_prop(p, d) for p, d in
                     zip(("x", "y", "z"), cam.get("from", [0, 3, 12])))
         look = tuple(cam_prop(p, d) for p, d in
@@ -757,6 +1148,376 @@ def write_png(path, W, H, pixel):
         chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b"")
     Path(path).write_bytes(png)
 
+# ------------------------------------------------------- shape painter --
+def _in_shape(shape, x, y):
+    kind = shape[0]
+    if kind == "ellipse":
+        _, cx, cy, rx, ry, _c = shape
+        return ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1
+    if kind == "rect":
+        _, x0, y0, x1, y1, _c = shape
+        return x0 <= x <= x1 and y0 <= y <= y1
+    if kind == "poly":
+        pts = shape[1]; inside = False; j = len(pts) - 1
+        for i in range(len(pts)):
+            xi, yi = pts[i]; xj, yj = pts[j]
+            if (yi > y) != (yj > y) and \
+                    x < (xj - xi) * (y - yi) / (yj - yi) + xi:
+                inside = not inside
+            j = i
+        return inside
+    if kind == "capsule":  # thick line segment (limbs, hair strands)
+        _, x1, y1, x2, y2, r, _c = shape
+        dx, dy = x2 - x1, y2 - y1
+        u = 0 if dx == dy == 0 else max(0, min(1,
+            ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)))
+        return math.hypot(x - (x1 + u * dx), y - (y1 + u * dy)) <= r
+    return False
+
+def _shape_bbox(shape, W, H):
+    kind = shape[0]
+    if kind == "ellipse":
+        _, cx, cy, rx, ry, _c = shape
+        box = (cx - rx, cy - ry, cx + rx, cy + ry)
+    elif kind == "rect":
+        box = shape[1:5]
+    elif kind == "poly":
+        xs = [p[0] for p in shape[1]]; ys = [p[1] for p in shape[1]]
+        box = (min(xs), min(ys), max(xs), max(ys))
+    elif kind == "capsule":
+        _, x1, y1, x2, y2, r, _c = shape
+        box = (min(x1, x2) - r, min(y1, y2) - r,
+               max(x1, x2) + r, max(y1, y2) + r)
+    else:
+        box = (0, 0, W, H)
+    return (max(0, int(box[0])), max(0, int(box[1])),
+            min(W - 1, int(box[2]) + 1), min(H - 1, int(box[3]) + 1))
+
+def paint(path, W, H, shapes, bg=None):
+    """Paint shapes (later = on top) over bg(x,y) or transparency.
+    Rasterises each shape only inside its bounding box (fast)."""
+    frame = bytearray(W * H * 4)
+    if bg:
+        for y in range(H):
+            row = b"".join(bytes(bg(x, y)) for x in range(0, W, 16))
+            # bg gradients vary slowly; expand 16px blocks
+            full = bytearray()
+            for i in range(0, W, 16):
+                full += row[i // 16 * 4:(i // 16 + 1) * 4] * min(16, W - i)
+            frame[y * W * 4:(y + 1) * W * 4] = full
+    for shape in shapes:
+        col = bytes(shape[-1])
+        x0, y0, x1, y1 = _shape_bbox(shape, W, H)
+        for y in range(y0, y1 + 1):
+            base = y * W * 4
+            for x in range(x0, x1 + 1):
+                if _in_shape(shape, x, y):
+                    frame[base + x * 4:base + x * 4 + 4] = col
+    raw = bytearray()
+    for y in range(H):
+        raw.append(0)
+        raw += frame[y * W * 4:(y + 1) * W * 4]
+    def chunk(tag, data):
+        c = struct.pack(">I", len(data)) + tag + data
+        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+    Path(path).write_bytes(
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(
+            ">IIBBBBB", W, H, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b""))
+
+def example_anime(folder):
+    """5-shot Seedance-style anime sequence: back follow -> inverted
+    front -> feet POV -> side fly -> aerial village reveal. Original
+    character (long dark hair, red ribbon, blue dress) kept consistent
+    across back/front/side/feet views; shot 1 uses a limb rig."""
+    d = Path(folder); (d / "assets").mkdir(parents=True, exist_ok=True)
+    A = d / "assets"
+    SKIN = (255, 214, 178, 255); HAIR = (52, 36, 48, 255)
+    HAIR_L = (96, 66, 84, 255); DRESS = (58, 110, 220, 255)
+    DRESS_L = (120, 170, 255, 255); WHITE = (250, 250, 255, 255)
+    RED = (225, 45, 70, 255); SHOE = (120, 72, 44, 255)
+    # ---- character views, 400x600 canvas, same proportions ----
+    def legs(spread=42, bend=0):
+        return [("capsule", 200 - spread, 430, 200 - spread - bend, 545,
+                 17, SKIN), ("capsule", 200 + spread, 430,
+                 200 + spread + bend, 545, 17, SKIN),
+                ("ellipse", 200 - spread - bend, 560, 30, 15, SHOE),
+                ("ellipse", 200 + spread + bend, 560, 30, 15, SHOE)]
+    def dress(flare=95):
+        return [("poly", [(155, 215), (245, 215), (200 + flare, 445),
+                          (200 - flare, 445)], DRESS),
+                ("poly", [(155, 215), (245, 215), (262, 320), (138, 320)],
+                 DRESS_L),
+                ("rect", 150, 205, 250, 232, WHITE)]
+    def ribbon(cx=200, cy=52):
+        return [("poly", [(cx, cy), (cx - 58, cy - 30), (cx - 52, cy + 26)],
+                 RED), ("poly", [(cx, cy), (cx + 58, cy - 30),
+                 (cx + 52, cy + 26)], RED),
+                ("ellipse", cx, cy, 15, 15, (180, 30, 55, 255))]
+    # Back view (body only — arms/legs are rig parts in the example)
+    paint(A / "girl_back_body.png", 400, 600,
+          dress() + [("ellipse", 200, 150, 78, 102, HAIR),
+                     ("poly", [(138, 130), (262, 130), (272, 372),
+                               (128, 372)], HAIR),
+                     ("capsule", 165, 90, 150, 360, 13, HAIR_L),
+                     ("capsule", 238, 90, 252, 360, 13, HAIR_L)] + ribbon())
+    # Rig parts: shoulder/hip at top-centre of each sprite (pivot 0.5,0)
+    paint(A / "arm.png", 90, 240,
+          [("capsule", 45, 18, 45, 105, 27, DRESS_L),
+           ("capsule", 45, 95, 45, 205, 16, SKIN),
+           ("ellipse", 45, 218, 17, 19, SKIN)])
+    paint(A / "leg.png", 90, 250,
+          [("capsule", 45, 15, 45, 190, 18, SKIN),
+           ("rect", 27, 168, 63, 198, WHITE),
+           ("ellipse", 52, 222, 32, 16, SHOE)])
+    # Front view
+    paint(A / "girl_front.png", 400, 600,
+          [("poly", [(118, 120), (282, 120), (300, 410), (100, 410)], HAIR)]
+          + legs(40, 14) + dress()
+          + [("capsule", 158, 235, 92, 350, 17, SKIN),
+             ("capsule", 242, 235, 308, 350, 17, SKIN),
+             ("ellipse", 200, 148, 72, 84, SKIN),
+             ("poly", [(128, 140), (272, 140), (258, 62), (142, 62)], HAIR),
+             ("poly", [(128, 140), (170, 96), (200, 140), (232, 96),
+                       (272, 140), (272, 108), (128, 108)], HAIR),
+             ("ellipse", 172, 160, 11, 17, (40, 28, 40, 255)),
+             ("ellipse", 228, 160, 11, 17, (40, 28, 40, 255)),
+             ("ellipse", 175, 154, 4, 6, WHITE),
+             ("ellipse", 231, 154, 4, 6, WHITE),
+             ("ellipse", 150, 188, 15, 8, (255, 165, 175, 200)),
+             ("ellipse", 250, 188, 15, 8, (255, 165, 175, 200)),
+             ("ellipse", 200, 196, 9, 6, (205, 90, 100, 255))] + ribbon())
+    # Side view (flying/running profile, hair streaming back)
+    paint(A / "girl_side.png", 520, 420,
+          [("poly", [(300, 60), (120, 30), (40, 120), (150, 150),
+                     (290, 165)], HAIR)]
+          + [("capsule", 285, 255, 175, 330, 17, SKIN),
+             ("capsule", 175, 330, 105, 315, 15, SKIN),
+             ("ellipse", 92, 312, 30, 14, SHOE),
+             ("capsule", 300, 260, 215, 360, 17, SKIN),
+             ("ellipse", 205, 372, 30, 14, SHOE),
+             ("poly", [(268, 150), (338, 165), (360, 300), (215, 320),
+                       (238, 210)], DRESS),
+             ("poly", [(268, 150), (338, 165), (348, 235), (252, 235)],
+              DRESS_L),
+             ("capsule", 330, 185, 445, 140, 16, SKIN),
+             ("ellipse", 452, 138, 16, 15, SKIN),
+             ("ellipse", 330, 105, 62, 72, SKIN),
+             ("poly", [(272, 100), (392, 92), (378, 30), (292, 34)], HAIR),
+             ("ellipse", 356, 112, 9, 14, (40, 28, 40, 255)),
+             ("ellipse", 359, 107, 3, 5, WHITE),
+             ("ellipse", 382, 138, 13, 7, (255, 165, 175, 200))]
+          + ribbon(318, 42))
+    # Feet POV shoe
+    paint(A / "foot.png", 300, 340,
+          [("rect", 118, 0, 182, 150, SKIN),
+           ("rect", 112, 128, 188, 172, WHITE),
+           ("poly", [(105, 165), (198, 165), (232, 300), (70, 300)], SHOE),
+           ("ellipse", 150, 298, 84, 30, (90, 52, 32, 255)),
+           ("capsule", 112, 215, 192, 215, 7, WHITE),
+           ("capsule", 108, 248, 198, 248, 7, WHITE)])
+    # ---- environment sprites ----
+    paint(A / "tree.png", 220, 380,
+          [("rect", 96, 240, 124, 380, (110, 75, 45, 255)),
+           ("ellipse", 110, 140, 95, 120, (38, 130, 62, 255)),
+           ("ellipse", 70, 100, 55, 70, (58, 160, 80, 255)),
+           ("ellipse", 155, 105, 52, 66, (48, 148, 72, 255))])
+    paint(A / "cloud.png", 420, 180,
+          [("ellipse", 210, 105, 150, 52, (255, 255, 255, 235)),
+           ("ellipse", 140, 82, 85, 46, (255, 255, 255, 235)),
+           ("ellipse", 285, 78, 95, 50, (255, 255, 255, 235))])
+    paint(A / "house.png", 300, 260,
+          [("rect", 55, 120, 245, 260, (245, 228, 200, 255)),
+           ("poly", [(30, 125), (150, 35), (270, 125)], (190, 80, 60, 255)),
+           ("rect", 128, 185, 172, 260, (120, 80, 50, 255)),
+           ("rect", 78, 150, 112, 188, (140, 200, 240, 255)),
+           ("rect", 192, 150, 226, 188, (140, 200, 240, 255))])
+    paint(A / "grass.png", 300, 160,
+          [("capsule", 60, 160, 35, 40, 9, (46, 150, 70, 255)),
+           ("capsule", 110, 160, 105, 25, 9, (62, 175, 85, 255)),
+           ("capsule", 165, 160, 185, 45, 9, (46, 150, 70, 255)),
+           ("capsule", 225, 160, 255, 60, 9, (72, 190, 95, 255)),
+           ("ellipse", 105, 30, 13, 13, (255, 170, 205, 255)),
+           ("ellipse", 255, 62, 11, 11, (255, 225, 130, 255))])
+    # ---- backgrounds 960x540 ----
+    def sky_bg(top, bot):
+        def bg(x, y):
+            u = y / 540
+            return tuple(int(top[i] + (bot[i] - top[i]) * u)
+                         for i in range(3)) + (255,)
+        return bg
+    clouds = [("ellipse", 180, 95, 130, 34, (255, 255, 255, 220)),
+              ("ellipse", 720, 70, 160, 38, (255, 255, 255, 220)),
+              ("ellipse", 520, 140, 105, 28, (255, 255, 255, 200)),
+              ("ellipse", 845, 105, 52, 52, (255, 226, 120, 255))]
+    paint(A / "bg_sky.png", 960, 540, clouds,
+          sky_bg((70, 150, 240), (205, 238, 255)))
+    forest = clouds + [
+        ("poly", [(0, 400), (240, 215), (480, 400)], (90, 140, 165, 255)),
+        ("poly", [(380, 400), (650, 190), (920, 400)], (75, 128, 155, 255)),
+        ("rect", 0, 385, 960, 540, (74, 160, 84, 255)),
+        ("poly", [(415, 540), (470, 400), (505, 400), (590, 540)],
+         (232, 205, 160, 255))]
+    for tx in (60, 180, 300, 660, 790, 895):
+        forest += [("rect", tx - 7, 330, tx + 7, 430, (110, 75, 45, 255)),
+                   ("ellipse", tx, 285, 62, 78, (40, 135, 66, 255))]
+    paint(A / "bg_forest.png", 960, 540, forest,
+          sky_bg((92, 168, 242), (214, 242, 255)))
+    village = [("rect", 0, 0, 960, 540, (96, 175, 92, 255)),
+               ("poly", [(0, 0), (430, 0), (300, 270), (0, 330)],
+                (140, 205, 105, 255)),
+               ("poly", [(560, 0), (960, 0), (960, 240), (640, 300)],
+                (240, 215, 120, 255)),
+               ("poly", [(0, 400), (960, 330), (960, 540), (0, 540)],
+                (82, 168, 88, 255)),
+               ("capsule", -20, 470, 980, 380, 26, (110, 195, 245, 255)),
+               ("capsule", 120, -20, 520, 560, 20, (238, 222, 185, 255)),
+               ("capsule", -20, 250, 980, 300, 16, (238, 222, 185, 255))]
+    seed = 777
+    for _ in range(26):
+        seed = (seed * 1103515245 + 12345) % 2 ** 31; hx = 40 + seed % 880
+        seed = (seed * 1103515245 + 12345) % 2 ** 31; hy = 60 + seed % 400
+        village += [("rect", hx, hy, hx + 44, hy + 32, (248, 232, 205, 255)),
+                    ("poly", [(hx - 5, hy), (hx + 22, hy - 20),
+                              (hx + 49, hy)], (195, 85, 62, 255))]
+    paint(A / "bg_village.png", 960, 540, village)
+    ground = [("poly", [(330, 540), (455, 0), (540, 0), (700, 540)],
+              (236, 210, 165, 255))]
+    seed = 4242
+    for _ in range(90):
+        seed = (seed * 1103515245 + 12345) % 2 ** 31; gx = seed % 960
+        seed = (seed * 1103515245 + 12345) % 2 ** 31; gy = seed % 540
+        ground.append(("ellipse", gx, gy, 5, 4,
+                       (255, 180, 210, 255) if seed % 3
+                       else (255, 235, 150, 255)))
+    paint(A / "bg_ground.png", 960, 540, ground,
+          sky_bg((70, 165, 80), (46, 130, 62)))
+    # ---- 5-shot movie ----
+    girl_views = {"back": "assets/girl_back_body.png",
+                  "front": "assets/girl_front.png",
+                  "side": "assets/girl_side.png",
+                  "feet": "assets/foot.png"}
+    movie = {
+        "title": "Anime flight — 5 shots", "output": "anime-movie.mp4",
+        "quality": "high", "chunk_seconds": 15, "transition": "whip",
+        "grade": "anime", "grain": 0,
+        "scenes": [
+            {"name": "1-back-follow", "type": "2d", "duration": 2.5,
+             "background": "assets/bg_forest.png", "background_depth": 0.10,
+             "depth_of_field": True, "focus_depth": 0.6,
+             "camera": {"preset": "back_follow"},
+             "effects": {"particles": "petals"},
+             "layers": [
+                 {"image": "assets/tree.png", "x": -0.42, "y": 0.12,
+                  "width": 0.20, "depth": 0.30, "scroll_x": 0.05},
+                 {"image": "assets/tree.png", "x": 0.44, "y": 0.18,
+                  "width": 0.30, "depth": 0.92, "scroll_x": -0.10},
+                 {"views": girl_views, "character": True, "width": 0.21,
+                  "depth": 0.6, "motion": {"preset": "run", "speed": 1.15},
+                  "keyframes": [
+                      {"t": 0, "x": -0.05, "y": 0.16, "ease": "smoother"},
+                      {"t": 2.5, "x": 0.05, "y": 0.10, "ease": "smoother"}],
+                  "parts": [
+                      {"image": "assets/leg.png", "x": -0.030, "y": 0.135,
+                       "width": 0.056, "pivot": [0.5, 0],
+                       "swing": {"amp": 26, "freq": 2.18, "phase": 0}},
+                      {"image": "assets/leg.png", "x": 0.030, "y": 0.135,
+                       "width": 0.056, "pivot": [0.5, 0],
+                       "swing": {"amp": 26, "freq": 2.18, "phase": 0.5}},
+                      {"image": "assets/arm.png", "x": -0.062, "y": -0.055,
+                       "width": 0.056, "pivot": [0.5, 0],
+                       "swing": {"amp": 20, "freq": 2.18, "phase": 0.5}},
+                      {"image": "assets/arm.png", "x": 0.062, "y": -0.055,
+                       "width": 0.056, "pivot": [0.5, 0], "flip_x": True,
+                       "swing": {"amp": 20, "freq": 2.18, "phase": 0}}]}],
+             "subtitles": [{"start": 0.3, "end": 2.3,
+                            "text": "Ruko! Main aa rahi hu!"}]},
+            {"name": "2-front-inverted", "type": "2d", "duration": 2.5,
+             "background": "assets/bg_sky.png", "background_depth": 0.08,
+             "camera": {"preset": "front_inverted"},
+             "effects": {"speed_lines": 0.35, "particles": "sparkle"},
+             "layers": [
+                 {"image": "assets/cloud.png", "x": -0.35, "y": -0.25,
+                  "width": 0.42, "depth": 0.35, "scroll_x": 0.14},
+                 {"image": "assets/cloud.png", "x": 0.38, "y": 0.30,
+                  "width": 0.52, "depth": 0.90, "scroll_x": -0.20},
+                 {"views": girl_views, "character": True, "width": 0.24,
+                  "depth": 0.6, "motion": {"preset": "fly"},
+                  "keyframes": [
+                      {"t": 0, "x": 0, "y": 0.05, "scale": 0.9,
+                       "ease": "smoother"},
+                      {"t": 2.5, "x": 0, "y": -0.02, "scale": 1.08,
+                       "ease": "smoother"}]}]},
+            {"name": "3-feet-pov", "type": "2d", "duration": 2.5,
+             "background": "assets/bg_ground.png", "background_depth": 0.15,
+             "background_scroll_x": 0.05,
+             "camera": {"preset": "feet_pov"},
+             "effects": {"motion_blur": True},
+             "layers": [
+                 {"image": "assets/grass.png", "x": -0.42, "y": -0.30,
+                  "width": 0.30, "depth": 0.93, "scroll_y": 0.42},
+                 {"image": "assets/grass.png", "x": 0.44, "y": -0.55,
+                  "width": 0.26, "depth": 0.90, "scroll_y": 0.42},
+                 {"image": "assets/grass.png", "x": -0.38, "y": -0.85,
+                  "width": 0.34, "depth": 0.94, "scroll_y": 0.42},
+                 {"views": girl_views, "character": True, "width": 0.27,
+                  "depth": 0.65, "x": -0.17, "y": 0.30,
+                  "motion": {"preset": "run", "speed": 1.3, "amp": 2.2,
+                             "phase": 0}},
+                 {"image": "assets/foot.png", "width": 0.27, "depth": 0.65,
+                  "x": 0.17, "y": 0.30, "flip_x": True,
+                  "motion": {"preset": "run", "speed": 1.3, "amp": 2.2,
+                             "phase": 0.5}}]},
+            {"name": "4-side-fly", "type": "2d", "duration": 2.5,
+             "background": "assets/bg_sky.png", "background_depth": 0.10,
+             "background_scroll_x": 0.06,
+             "depth_of_field": True, "focus_depth": 0.6,
+             "camera": {"preset": "side_fly"},
+             "effects": {"speed_lines": 0.55, "motion_blur": True},
+             "layers": [
+                 {"image": "assets/cloud.png", "x": 0.30, "y": -0.28,
+                  "width": 0.40, "depth": 0.30, "scroll_x": -0.22},
+                 {"image": "assets/house.png", "x": 0.45, "y": 0.36,
+                  "width": 0.30, "depth": 0.88, "scroll_x": -0.42},
+                 {"image": "assets/tree.png", "x": -0.40, "y": 0.34,
+                  "width": 0.22, "depth": 0.92, "scroll_x": -0.50},
+                 {"image": "assets/house.png", "x": 1.05, "y": 0.38,
+                  "width": 0.34, "depth": 0.90, "scroll_x": -0.46},
+                 {"image": "assets/tree.png", "x": 0.85, "y": 0.32,
+                  "width": 0.26, "depth": 0.93, "scroll_x": -0.52},
+                 {"views": girl_views, "character": True, "width": 0.34,
+                  "depth": 0.6, "motion": {"preset": "fly", "amp": 1.2},
+                  "keyframes": [
+                      {"t": 0, "x": -0.08, "y": 0.02, "ease": "smoother"},
+                      {"t": 2.5, "x": 0.08, "y": -0.04,
+                       "ease": "smoother"}]}]},
+            {"name": "5-aerial-village", "type": "2d", "duration": 2.5,
+             "background": "assets/bg_village.png",
+             "background_depth": 0.06,
+             "camera": {"preset": "aerial_reveal"},
+             "effects": {"particles": "petals"},
+             "layers": [
+                 {"image": "assets/cloud.png", "x": -0.38, "y": -0.30,
+                  "width": 0.55, "depth": 0.95, "blur": 6,
+                  "scroll_x": 0.05},
+                 {"image": "assets/cloud.png", "x": 0.42, "y": 0.34,
+                  "width": 0.62, "depth": 0.97, "blur": 8,
+                  "scroll_x": -0.04},
+                 {"views": girl_views, "character": True, "width": 0.15,
+                  "depth": 0.6, "motion": {"preset": "fly"},
+                  "keyframes": [
+                      {"t": 0, "x": 0, "y": 0.05, "scale": 1.15,
+                       "ease": "smoother"},
+                      {"t": 2.5, "x": 0.06, "y": -0.08, "scale": 0.72,
+                       "ease": "smoother"}]}],
+             "subtitles": [{"start": 0.8, "end": 2.4,
+                            "text": "Poora gaon dikh raha hai!"}]}]}
+    (d / "movie.json").write_text(json.dumps(movie, indent=1))
+    print(f"Anime example written to {d}/movie.json "
+          "(5 shots, 12.5s: back/front-inverted/feet-POV/side/aerial)")
+    print("Try:  python movie.py render " + str(d / "movie.json"))
+    print("      python movie.py assemble " + str(d / "movie.json"))
+
 def example(folder):
     d = Path(folder); (d / "assets").mkdir(parents=True, exist_ok=True)
     def bg(x, y):
@@ -830,6 +1591,8 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("example").add_argument("folder", nargs="?",
                                            default="example-movie")
+    sub.add_parser("example-anime").add_argument(
+        "folder", nargs="?", default="example-anime")
     for name in ("plan", "next", "status", "assemble", "verify"):
         p = sub.add_parser(name); p.add_argument("project")
         if name == "assemble": p.add_argument("--overwrite", action="store_true")
@@ -839,6 +1602,7 @@ def main():
     args = ap.parse_args()
     if shutil.which("ffmpeg") is None: fail("ffmpeg not on PATH")
     if args.cmd == "example": return example(args.folder)
+    if args.cmd == "example-anime": return example_anime(args.folder)
     proj = Project(args.project)
     if args.cmd == "plan": plan(proj)
     elif args.cmd == "next": render(proj, only_next=True)
