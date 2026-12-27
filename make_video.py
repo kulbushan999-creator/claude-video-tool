@@ -45,6 +45,11 @@ Useful flags:
   --fresh             discard the cache and render everything from scratch
   --clean             delete the cache folder after a successful render
   --overwrite         replace the output file if it already exists
+  --serve             after rendering, open a browser download page
+                      (ready in under 5 seconds) with a Download button
+  --serve-file VIDEO  skip rendering: just serve an existing video on
+                      that download page (fastest way to get a download
+                      option for a video that is already made)
 
 The output file is written atomically (rendered to a .partial file, then
 renamed), so an interrupted render never leaves a corrupt "finished" MP4.
@@ -637,6 +642,7 @@ def render_project(project, base, opts):
     else:
         print(f"Cache kept at {work_dir} (delete it, or rerun with "
               f"--clean, when you no longer need resume).")
+    return output
 
 
 def render_legacy(title, image, audio, output, opts):
@@ -651,7 +657,7 @@ def render_legacy(title, image, audio, output, opts):
         "transition": "cut",
         "scenes": [{"image": str(Path(image).resolve()), "zoom": "in"}],
     }
-    render_project(project, Path.cwd(), opts)
+    return render_project(project, Path.cwd(), opts)
 
 
 def main():
@@ -671,12 +677,42 @@ def main():
                         help="discard cached pieces and render from scratch")
     parser.add_argument("--clean", action="store_true",
                         help="delete the cache folder after a successful render")
+    parser.add_argument("--serve", action="store_true",
+                        help="after rendering, open a browser download "
+                             "page (ready in under 5 seconds)")
+    parser.add_argument("--serve-file", metavar="VIDEO", default=None,
+                        help="do not render: serve this existing video "
+                             "on the browser download page")
+    parser.add_argument("--serve-host", default="127.0.0.1",
+                        help="download page bind address (default "
+                             "127.0.0.1; 0.0.0.0 shares on home Wi-Fi "
+                             "with a token link)")
+    parser.add_argument("--serve-port", type=int, default=8765,
+                        help="download page port (default 8765)")
+    parser.add_argument("--no-open", action="store_true",
+                        help="with --serve/--serve-file, print the URL "
+                             "instead of auto-opening the browser")
     parser.add_argument("legacy", nargs="*",
                         help='legacy mode: "title" image audio output')
     args = parser.parse_args()
 
+    def serve(path):
+        # Imported here so rendering never depends on the server module.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from download_server import serve_file
+        try:
+            serve_file(path, host=args.serve_host, port=args.serve_port,
+                       open_browser=not args.no_open)
+        except FileNotFoundError as e:
+            fail(str(e))
+
     try:
-        if args.project:
+        if args.serve_file:
+            if args.project or args.legacy:
+                parser.error("use --serve-file on its own, without "
+                             "--project or legacy arguments")
+            serve(args.serve_file)
+        elif args.project:
             if args.legacy:
                 parser.error("use either --project or legacy arguments, not both")
             project_path = Path(args.project)
@@ -684,13 +720,18 @@ def main():
                 project = json.loads(project_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as e:
                 fail(f"could not read project file {project_path}: {e}")
-            render_project(project, project_path.resolve().parent, args)
+            output = render_project(project,
+                                    project_path.resolve().parent, args)
+            if args.serve or project.get("serve"):
+                serve(output)
         elif len(args.legacy) == 4:
-            render_legacy(*args.legacy, opts=args)
+            output = render_legacy(*args.legacy, opts=args)
+            if args.serve:
+                serve(output)
         else:
             parser.print_usage(sys.stderr)
-            fail('give --project project.json, or: '
-                 '"title" image.jpg audio.mp3 output.mp4')
+            fail('give --project project.json, --serve-file video.mp4, '
+                 'or: "title" image.jpg audio.mp3 output.mp4')
     except KeyboardInterrupt:
         print("\nInterrupted. Finished pieces are cached — run the same "
               "command again to resume where it stopped.", file=sys.stderr)
