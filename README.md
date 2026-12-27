@@ -17,6 +17,13 @@ Requires ffmpeg on your PATH.
 - Scene transitions can be a fade or a hard cut.
 - Narration audio is synchronised with the scenes, so each scene lasts as long as its narration.
 
+## Long videos
+
+- Rendering is chunked, so long videos are rendered in smaller pieces and then joined.
+- Rendering is resumable: if a render is interrupted, completed chunks are kept and rendering continues from where it left off instead of starting again.
+- This supports 10-minute videos.
+
 ## Testing
 
-Tested end to end with a 7s (7-second) video.
+- Tested end to end with a 7s (7-second) video.
+- Tested chunked, resumable rendering with a 600s (10-minute) video.
